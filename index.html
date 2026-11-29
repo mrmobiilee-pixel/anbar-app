@@ -140,7 +140,7 @@ textarea{background:var(--surface);border:1px solid var(--line);border-radius:8p
 .lockbox h1{font-size:20px;margin:0 0 4px}.lockbox form{display:flex;flex-direction:column;gap:12px;margin-top:14px}
 
 .lock[hidden]{display:none}
-body.locked>*:not(#lock):not(#toast):not(#gh-setup){display:none!important}
+body.locked>*:not(#lock):not(#toast):not(#gh-setup):not(#gh-sync){display:none!important}
 </style>
 </head><body>
 <div class="wrap">
@@ -567,7 +567,8 @@ const tree=new Map();      // path -> sha (remote truth)
 const data=new Map();      // path -> parsed object (cached) | null when deleted locally
 const pending=new Map();   // path -> object | null (local, unflushed or in flight)
 const listeners=new Map(); // collection -> Set(cb)
-let treeEtag=null,started=false,flushing=false,flushTimer=null,lastErr=null;
+let treeEtag=null,started=false,flushing=false,flushTimer=null,lastErr=null,authBad=false;
+const canSync=()=>!!(cfg&&cfg.token&&!authBad);
 const status={ok:false,pending:0};
 window.__ghStatus=status;
 
@@ -589,6 +590,7 @@ async function gh(method,path,body,extra){
 }
 async function blobText(sha){
   let t=await idbGet(sha);if(t!=null)return t;
+  if(!canSync())throw new GhError(0,"no token");
   const r=await fetch(API+"/repos/"+cfg.owner+"/"+cfg.repo+"/git/blobs/"+sha,{headers:{"Authorization":"Bearer "+cfg.token,"Accept":"application/vnd.github.raw+json"}});
   if(!r.ok)throw new GhError(r.status,"blob "+r.status);
   t=await r.text();idbPut(sha,t);return t;
@@ -603,7 +605,9 @@ async function loadPath(p){
   if(pending.has(p))return pending.get(p);
   if(data.has(p))return data.get(p);
   const sha=tree.get(p);if(!sha)return null;
-  const o=JSON.parse(await blobText(sha));
+  let txt;
+  try{txt=await blobText(sha)}catch(e){if(!canSync())return null;throw e}
+  const o=JSON.parse(txt);
   if(!pending.has(p)&&tree.get(p)===sha)data.set(p,o);
   return o;
 }
@@ -631,6 +635,8 @@ async function emit(c){
 }
 function emitErr(err){listeners.forEach(set=>set.forEach(cb=>{try{cb.err&&cb.err(err)}catch(e){}}))}
 
+function saveTree(){try{idbPut("__tree",JSON.stringify({etag:treeEtag,e:Array.from(tree)}))}catch(e){}}
+function saveCfg(c){const t=JSON.stringify(c);try{localStorage.setItem(CFG_KEY,t)}catch(e){}idbPut("__cfg",t)}
 /* ---- polling ---- */
 async function pollOnce(){
   const h={};if(treeEtag)h["If-None-Match"]=treeEtag;
@@ -644,6 +650,7 @@ async function pollOnce(){
   next.forEach((sha,p)=>{if(tree.get(p)!==sha){changed.add(p);data.delete(p)}});
   tree.forEach((_,p)=>{if(!next.has(p)){changed.add(p);data.delete(p)}});
   tree.clear();next.forEach((v,k)=>tree.set(k,v));
+  saveTree();
   const cols=new Set();
   changed.forEach(p=>{const x=parsePath(p);if(x)cols.add(x.c)});
   return cols;
@@ -651,28 +658,29 @@ async function pollOnce(){
 async function pollLoop(){
   for(;;){
     await new Promise(r=>setTimeout(r,POLL_MS));
-    if(document.hidden||!cfg||flushing||pending.size)continue;
+    if(document.hidden||!canSync()||flushing||pending.size)continue;
     try{
       const cols=await pollOnce();
       if(cols&&cols.size)for(const c of cols)await emit(c);
       else if(cols===false)ping();
       else ping();
       lastErr=null;
-    }catch(e){status.ok=false;if(e.status===401||e.status===403||e.status===404){emitErr(e)}else ping(false)}
+    }catch(e){status.ok=false;if(e.status===401)authBad=true;ping(false)}
   }
 }
 function ping(ok){listeners.forEach(set=>set.forEach(cb=>{try{cb.ping&&cb.ping(ok!==false)}catch(e){}}))}
-document.addEventListener("visibilitychange",()=>{if(!document.hidden&&cfg&&started)pollNow()});
-window.addEventListener("online",()=>{if(cfg&&started){pollNow();scheduleFlush(50)}});
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&canSync()&&started)pollNow()});
+window.addEventListener("online",()=>{if(canSync()&&started){pollNow();scheduleFlush(50)}});
 async function pollNow(){
   if(flushing||pending.size)return;
-  try{const cols=await pollOnce();if(cols&&cols.size)for(const c of cols)await emit(c);ping()}catch(e){status.ok=false;ping(false)}
+  try{const cols=await pollOnce();if(cols&&cols.size)for(const c of cols)await emit(c);ping()}catch(e){status.ok=false;if(e.status===401)authBad=true;ping(false)}
 }
 
 /* ---- writing (batched commits) ---- */
 function scheduleFlush(ms){clearTimeout(flushTimer);flushTimer=setTimeout(flush,ms==null?400:ms)}
 async function flush(){
   if(flushing||!pending.size)return;
+  if(!canSync()){status.ok=false;status.pending=pending.size;ping(false);return}
   flushing=true;
   try{
     for(let attempt=0;attempt<6&&pending.size;attempt++){
@@ -701,7 +709,7 @@ async function flush(){
           const cur=pending.get(p);
           if(v===null?cur===null:(cur===v.o))pending.delete(p);
         });
-        treeEtag=null;status.ok=true;lastErr=null;
+        treeEtag=null;saveTree();status.ok=true;lastErr=null;
         break;
       }catch(e){
         if(e.status===422||e.status===409){await new Promise(r=>setTimeout(r,300+attempt*400));continue}
@@ -710,7 +718,8 @@ async function flush(){
     }
   }catch(e){
     lastErr=e;status.ok=false;
-    if(e.status===401||e.status===403||e.status===404)emitErr(e);else ping(false);
+    if(e.status===401)authBad=true;
+    ping(false);
     flushing=false;if(pending.size)setTimeout(()=>scheduleFlush(0),8000);
     status.pending=pending.size;return;
   }
@@ -780,7 +789,7 @@ function css(){
   "#gh-setup .e{color:#b3261e;font-size:13px;min-height:20px}#gh-setup details{font-size:12px;color:#5d6b76}";
   document.head.appendChild(s);
 }
-function askToken(msg){
+function askToken(msg,canCancel){
   return new Promise(res=>{
     css();
     const d=document.createElement("div");d.id="gh-setup";
@@ -788,7 +797,7 @@ function askToken(msg){
     d.innerHTML='<div class="b"><h1>اتصال به اطلاعات فروشگاه</h1><p>برای هم‌گام شدن این دستگاه با بقیه‌ی دستگاه‌ها، «توکن دسترسی» را یک بار وارد کنید. این توکن فقط روی همین دستگاه ذخیره می‌شود.</p>'+
     '<input id="gh-tok" type="password" autocomplete="off" placeholder="github_pat_..."><div class="e" id="gh-err">'+(msg||"")+'</div>'+
     '<details><summary>تنظیمات پیشرفته</summary><input id="gh-own" value="'+c.owner+'"><input id="gh-rep" value="'+c.repo+'"></details>'+
-    '<button id="gh-go">اتصال</button></div>';
+    '<button id="gh-go">اتصال</button>'+(canCancel?'<button id="gh-no" style="background:#e8edf0;color:#18232b;margin-top:8px">بعداً</button>':'')+'</div>';
     document.body.appendChild(d);
     const go=async()=>{
       const tok=d.querySelector("#gh-tok").value.trim();
@@ -796,27 +805,64 @@ function askToken(msg){
       const nc={token:tok,owner:d.querySelector("#gh-own").value.trim()||DEF.owner,repo:d.querySelector("#gh-rep").value.trim()||DEF.repo,branch:DEF.branch};
       d.querySelector("#gh-go").disabled=true;d.querySelector("#gh-err").textContent="در حال بررسی…";
       const old=cfg;cfg=nc;
-      try{await pollOnce();localStorage.setItem(CFG_KEY,JSON.stringify(nc));d.remove();res(true)}
-      catch(e){cfg=old;d.querySelector("#gh-go").disabled=false;d.querySelector("#gh-err").textContent=(e.status===401||e.status===403||e.status===404)?"توکن معتبر نیست یا به مخزن اطلاعات دسترسی ندارد.":"اتصال برقرار نشد: "+e.message}
+      try{authBad=false;await pollOnce();saveCfg(nc);d.remove();res(true)}
+      catch(e){cfg=old;if(e.status===401&&old&&old.token)authBad=true;d.querySelector("#gh-go").disabled=false;d.querySelector("#gh-err").textContent=(e.status===401||e.status===403||e.status===404)?"توکن معتبر نیست یا به مخزن اطلاعات دسترسی ندارد.":"اتصال برقرار نشد: "+e.message}
     };
     d.querySelector("#gh-go").onclick=go;
+    const no=d.querySelector("#gh-no");if(no)no.onclick=()=>{d.remove();res(false)};
     d.querySelector("#gh-tok").addEventListener("keydown",e=>{if(e.key==="Enter")go()});
   });
 }
-window.__ghReset=function(){try{localStorage.removeItem(CFG_KEY)}catch(e){}location.reload()};
+window.__ghReset=function(){try{localStorage.removeItem(CFG_KEY)}catch(e){}try{idbPut("__cfg","")}catch(e){}setTimeout(()=>location.reload(),300)};
 
 async function connect(){
   window.__dbPending=true;
   try{
     idb=await idbOpen();
     restorePending();
-    let ok=false;
-    if(cfg&&cfg.token){try{await pollOnce();ok=true}catch(e){if(e.status===401||e.status===403||e.status===404)ok=false;else if(!navigator.onLine){ok=true}else ok=false}}
-    if(!ok)await askToken(cfg&&cfg.token?"توکن قبلی کار نمی‌کند؛ توکن جدید وارد کنید.":"");
+    try{if(navigator.storage&&navigator.storage.persist)navigator.storage.persist()}catch(e){}
+    if(!cfg||!cfg.token){const s=await idbGet("__cfg");if(s){try{cfg=JSON.parse(s);localStorage.setItem(CFG_KEY,s)}catch(e){}}}
+    else idbPut("__cfg",JSON.stringify(cfg));
+    let hasCache=false;
+    const ct=await idbGet("__tree");
+    if(ct){try{const o=JSON.parse(ct);o.e.forEach(([p,sh])=>tree.set(p,sh));treeEtag=o.etag||null;hasCache=tree.size>0}catch(e){}}
+    if(cfg&&cfg.token){
+      const pr=pollOnce();
+      const r=await Promise.race([pr.then(()=>1,e=>e),new Promise(x=>setTimeout(()=>x(0),6000))]);
+      if(r===0){pr.then(cols=>{if(cols&&cols.size)cols.forEach(c=>emit(c))},()=>{})}
+      else if(r&&r.status===401)authBad=true;
+    }
+    /* the token is requested only at first setup; afterwards the app opens from the local cache */
+    if(!hasCache&&(!cfg||!cfg.token||authBad))await askToken(authBad?"توکن قبلی کار نمی‌کند؛ توکن جدید وارد کنید.":"");
     started=true;pollLoop();
     if(pending.size)scheduleFlush(500);
+    setTimeout(syncButton,300);
     return dbApi;
   }finally{window.__dbPending=false}
+}
+/* small sync button: the only place the token is requested after first setup */
+function syncButton(){
+  if(document.getElementById("gh-sync"))return;
+  const b=document.createElement("button");b.id="gh-sync";
+  b.style.cssText="position:fixed;left:10px;bottom:10px;z-index:9000;font:inherit;font-size:12px;padding:6px 11px;border-radius:99px;border:1px solid #dbe1e6;background:#fff;color:#18232b;box-shadow:0 2px 8px rgba(0,0,0,.15);cursor:pointer;direction:rtl;opacity:.92";
+  document.body.appendChild(b);
+  let busy=false;
+  const label=()=>{
+    if(busy){b.textContent="… در حال همگام‌سازی";return}
+    if(!canSync()){b.textContent="🔑 همگام‌سازی"+(pending.size?" ("+pending.size+" تغییر)":"");b.style.background="#fff4d6";return}
+    if(pending.size){b.textContent="⏳ "+pending.size+" تغییر در انتظار";b.style.background="#fff4d6";return}
+    if(!status.ok){b.textContent="⚠ آفلاین";b.style.background="#fde4e1";return}
+    b.textContent="✓ همگام";b.style.background="#e3f4e8";
+  };
+  b.onclick=async()=>{
+    if(busy)return;
+    try{
+      if(!canSync()){busy=true;label();const ok=await askToken("",true);busy=false;if(!ok){label();return}busy=true;label();listeners.forEach((_,c)=>emit(c));scheduleFlush(0)}
+      else{busy=true;label();const cols=await pollOnce();if(cols&&cols.size)for(const c of cols)await emit(c);scheduleFlush(0)}
+    }catch(e){if(e.status===401)authBad=true;status.ok=false}
+    busy=false;label();
+  };
+  label();setInterval(label,2000);
 }
 /* clear persisted queue once empty */
 setInterval(()=>{if(!pending.size){try{localStorage.removeItem(PKEY)}catch(e){}}else persistPending()},3000);
