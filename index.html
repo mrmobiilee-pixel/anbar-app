@@ -2100,15 +2100,9 @@ $("#due-form").addEventListener("submit",async e=>{
 /* ---------- installment sales ---------- */
 let saleMode="cash",sellGoodsTotal=0,sellProfitNow=0;
 function buildInstallments(remaining,n){
-  let each=Math.round(remaining/n/1000)*1000;
-  if(each<=0)each=Math.round(remaining/n);
-  let arr=[],left=remaining;
-  for(let i=0;i<n;i++){const a=i===n-1?left:each;arr.push(a);left-=a}
-  if(arr[n-1]<=0){
-    each=Math.floor(remaining/n);arr=[];left=remaining;
-    for(let i=0;i<n;i++){const a=i===n-1?left:each;arr.push(a);left-=a}
-  }
-  return arr;
+  if(!Number.isSafeInteger(remaining)||!Number.isInteger(n)||n<1||n>60||remaining<n)return [];
+  const each=Math.floor(remaining/n),extra=remaining%n;
+  return Array.from({length:n},(_,i)=>each+(i>=n-extra?1:0));
 }
 function instInputs(){
   return {down:parseNum($("#sl-down").value)||0,n:Math.round(parseNum($("#sl-n").value)),
@@ -2118,7 +2112,9 @@ function planFor(goods){
   const i=instInputs();
   if(!(i.n>=1&&i.n<=60)||!(i.iv>=1&&i.iv<=12)||i.down<0||i.down>goods||i.pct<0||!(goods>0))return null;
   const financed=goods-i.down,markup=Math.round(financed*i.pct/100),remaining=financed+markup;
-  return Object.assign(i,{financed,markup,remaining,amounts:remaining>0?buildInstallments(remaining,i.n):[]});
+  const amounts=buildInstallments(remaining,i.n);
+  if(amounts.length!==i.n)return null;
+  return Object.assign(i,{financed,markup,remaining,amounts});
 }
 function updateInstPreview(){
   const el=$("#inst-prev");
