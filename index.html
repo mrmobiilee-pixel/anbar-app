@@ -606,7 +606,7 @@ async function loadPath(p){
   if(data.has(p))return data.get(p);
   const sha=tree.get(p);if(!sha)return null;
   let txt;
-  try{txt=await blobText(sha)}catch(e){if(!canSync())return null;throw e}
+  try{txt=await blobText(sha)}catch(e){throw e}
   const o=JSON.parse(txt);
   if(!pending.has(p)&&tree.get(p)===sha)data.set(p,o);
   return o;
@@ -643,6 +643,7 @@ async function pollOnce(){
   const res=await gh("GET","/git/trees/"+encodeURIComponent(cfg.branch)+"?recursive=1",null,h);
   status.ok=true;
   if(res.status===304)return false;
+  if(res.json.truncated)throw new Error("Incomplete remote tree");
   treeEtag=res.r.headers.get("etag");
   const next=new Map();
   (res.json.tree||[]).forEach(t=>{if(t.type==="blob"&&t.path.startsWith("data/"))next.set(t.path,t.sha)});
@@ -876,6 +877,17 @@ const downloads={async save(o){
 }};
 window.claude={use:async n=>n==="db"?connect():n==="downloads"?downloads:null};
 window.__ghTest={dbApi,tree,pending,flush,pollOnce};
+window.__backupSnapshot=async function(collections){
+  if(!canSync()||flushing||pending.size)throw new Error("Sync required");
+  await pollOnce();
+  if(flushing||pending.size)throw new Error("Pending edits");
+  const snapshot=Array.from(tree);
+  const out=Object.create(null);
+  for(const c of collections)out[c]=Object.create(null);
+  await mapPool(snapshot,4,async ([p,sha])=>{const x=parsePath(p);if(x&&Object.hasOwn(out,x.c))out[x.c][x.id]=JSON.parse(await blobText(sha));});
+  if(flushing||pending.size||tree.size!==snapshot.length||snapshot.some(([p,sha])=>tree.get(p)!==sha))throw new Error("Data changed during backup");
+  return out;
+};
 })();
 </script>
 <script>
@@ -2484,7 +2496,7 @@ function renderReport(){
   $("#report-hint").textContent=daily>0
     ?"از سود هر روز از "+faDate(settings().shopStart||today)+" به بعد، "+fmt(dailyShopCost())+" تومان هزینه‌ی مغازه کم می‌شود (جمع ماهانه ÷ ۳۰) و اول هر ماه شمسی جمع هزینه‌ی ماه از صفر شروع می‌شود. سود فروش اقساطی کامل در روز فروش حساب می‌شود و سود تعمیر در روز تحویل."
     :"هزینه‌ی مغازه ثبت نشده است. از تب «هزینه‌ها» اجاره، شارژ، برق و اینترنت را وارد کنید تا از سود روزانه کم شود.";
-  $("#report-box").innerHTML='<table style="min-width:900px"><thead><tr><th>تاریخ</th><th>جمع فروش</th><th>سود فروش</th><th>سود تعمیرات</th><th>هزینه‌ی مغازه</th><th>خالص روز</th><th>مبلغ خرید</th><th>سود خالص پس از کسر خرید</th></tr></thead><tbody>'+
+  $("#report-box").innerHTML='<table style="min-width:900px"><thead><tr><th>تاریخ</th><th>جمع فروش</th><th>سود فروش</th><th>سود تعمیرات</th><th>هزینه‌ی مغازه</th><th>خالص روز</th><th>مبلغ خرید</th><th>مانده تحلیلی پس از کسر خرید</th></tr></thead><tbody>'+
     rows.map(r=>'<tr'+(r.iso===today?' style="background:var(--accent-soft)"':"")+"><td>"+faDate(r.iso)+(r.iso===today?' <span class="pill">امروز</span>':"")+'</td><td class="num">'+fmt(r.s.total)+
       '</td><td class="num">'+fmt(r.s.profit)+'</td><td class="num">'+fmt(r.rp)+'</td><td class="num">'+(r.dc?"−"+fmt(r.dc):"—")+'</td><td class="num '+cls(r.net)+'">'+fmt(r.net)+'</td><td class="num">'+(r.buy?fmt(r.buy):"—")+'</td><td class="num '+cls(r.net-r.buy)+'"><b>'+fmt(r.net-r.buy)+"</b></td></tr>").join("")+"</tbody></table>";
 }
@@ -2974,13 +2986,7 @@ const BK=["products","models","invoices","settings","units","sales","repairs","e
 let restoreData=null;
 async function gatherAll(){
   if(!db)throw new Error("database unavailable");
-  const out=Object.create(null);
-  for(const c of BK){
-    out[c]=Object.create(null);
-    if(db){const s=await db.collection(c).get();s.docs.forEach(d=>{out[c][d.id]=d.data()})}
-    else if(col[c])col[c].forEach((v,id)=>{out[c][id]=v});
-  }
-  return out;
+  return window.__backupSnapshot(BK);
 }
 function renderRestore(){
   const box=$("#bk-restore");
@@ -2999,7 +3005,7 @@ $("#bk-save").addEventListener("click",async e=>{
     await dl.save({filename:"backup-"+todayISO()+".json",data:text});
     await put("settings","main",Object.assign({},col.settings.get("main")||{},{lastBackup:todayISO()}));
     toast("بک‌آپ ذخیره شد");
-  }catch(err){if(!err||err.code!=="declined")toast("بک‌آپ گرفته نشد")}
+  }catch(err){if(!err||err.code!=="declined")toast("بک‌آپ گرفته نشد؛ ابتدا همگام‌سازی کامل را انجام دهید")}
   b.disabled=false;
 });
 $("#bk-pdf").addEventListener("click",async e=>{
@@ -3030,7 +3036,7 @@ $("#bk-file").addEventListener("change",async e=>{
   const f=e.target.files[0];e.target.value="";if(!f)return;
   try{
     const j=JSON.parse(await f.text());
-    if(!j||j.app!=="anbar"||j.v!==1||!j.collections||typeof j.collections!=="object"||Array.isArray(j.collections))throw 0;
+    if(!j||j.app!=="anbar"||j.v!==1||!j.collections||typeof j.collections!=="object"||Array.isArray(j.collections)||(j.at!=null&&(typeof j.at!=="string"||!Number.isFinite(Date.parse(j.at)))))throw 0;
     for(const [c,docs] of Object.entries(j.collections)){
       if(!BK.includes(c)||!docs||typeof docs!=="object"||Array.isArray(docs))throw 0;
       for(const [id,doc] of Object.entries(docs))if(!id||/[\/\\]/.test(id)||["__proto__","constructor","prototype"].includes(id)||!doc||typeof doc!=="object"||Array.isArray(doc))throw 0;
