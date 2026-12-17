@@ -524,7 +524,7 @@ body.locked>*:not(#lock):not(#toast):not(#gh-setup):not(#gh-sync){display:none!i
       <p class="hint">اطلاعات روی پایگاه مشترک همین صفحه ذخیره می‌شود؛ هر دستگاه (گوشی، لپتاپ) که همین لینک را با همین حساب باز کند، همان اطلاعات را می‌بیند. فایل بک‌آپ یک نسخه‌ی جدا برای اطمینان است.</p>
       <div class="inl" style="flex-wrap:wrap"><button class="btn" type="button" id="bk-save">گرفتن بک‌آپ (ذخیره‌ی فایل)</button>
         <label class="btn ghost" style="cursor:pointer">بازیابی از فایل بک‌آپ<input id="bk-file" type="file" accept=".json,application/json" hidden></label>
-        <span class="sub" id="bk-last"></span></div>
+        <button class="btn ghost" type="button" id="bk-pdf">گزارش کامل PDF / چاپ</button><span class="sub" id="bk-last"></span></div>
       <div id="bk-restore"></div>
     </div>
     <div class="card" style="margin-bottom:16px">
@@ -2405,7 +2405,7 @@ function allDatesUpToToday(){
   for(const v of col.invoices.values())if(v.date&&v.date<min)min=v.date;
   for(const v of col.repairs.values()){const d=v.deliveredDate||v.date;if(d&&d<min)min=d}
   for(const v of col.expenses.values())if(v.shop&&v.date&&v.date<min)min=v.date;
-  const ss=settings().shopStart;if(ss&&ss>min)min=ss;
+  const ss=settings().shopStart;if(ss&&ss<min)min=ss;
   const out=[];for(let i=0;i<=daysBetween(min,today);i++)out.push(addDays(min,i));
   return out;
 }
@@ -2468,8 +2468,8 @@ function renderReport(){
   const totAfter=totNet-totBuy,todayAfter=rows[0]?rows[0].net-rows[0].buy:0;
   const todayNet=rows[0]?rows[0].net:0,pers=monthPersonal(monthKey(today));
   const cls=v=>v<0?"loss":"gain";
-  $("#report-sum").innerHTML='<div class="stat"><b class="num '+cls(totAfter)+'">'+fmt(totAfter)+"</b><span>سود خالص تا امروز، پس از کسر همه‌ی خریدها و هزینه‌های مغازه (تومان)</span></div>"+
-    '<div class="stat"><b class="num '+cls(todayAfter)+'">'+fmt(todayAfter)+"</b><span>سود خالص امروز پس از کسر خرید</span></div>"+
+  $("#report-sum").innerHTML='<div class="stat"><b class="num '+cls(totAfter)+'">'+fmt(totAfter)+"</b><span>مانده تحلیلی پس از کسر خریدها از سود عملیاتی (تومان)</span></div>"+
+    '<div class="stat"><b class="num '+cls(todayAfter)+'">'+fmt(todayAfter)+"</b><span>مانده تحلیلی امروز پس از کسر خرید</span></div>"+
     '<div class="stat"><b class="num">'+fmt(totProfit)+"</b><span>جمع سود فروش و تعمیرات تا امروز</span></div>"+
     '<div class="stat"><b class="num">'+fmt(totShop)+"</b><span>جمع هزینه‌ی مغازه تا امروز</span></div>"+
     '<div class="stat"><b class="num">'+fmt(totBuy)+"</b><span>جمع خریدها تا امروز</span></div>"+
@@ -2973,9 +2973,10 @@ $("#hd-nav").addEventListener("click",e=>{
 const BK=["products","models","invoices","settings","units","sales","repairs","expenses","shopcosts","payments","customers","withdrawals","personpay","photos","repairphotos"];
 let restoreData=null;
 async function gatherAll(){
-  const out={};
+  if(!db)throw new Error("database unavailable");
+  const out=Object.create(null);
   for(const c of BK){
-    out[c]={};
+    out[c]=Object.create(null);
     if(db){const s=await db.collection(c).get();s.docs.forEach(d=>{out[c][d.id]=d.data()})}
     else if(col[c])col[c].forEach((v,id)=>{out[c][id]=v});
   }
@@ -3001,11 +3002,39 @@ $("#bk-save").addEventListener("click",async e=>{
   }catch(err){if(!err||err.code!=="declined")toast("بک‌آپ گرفته نشد")}
   b.disabled=false;
 });
+$("#bk-pdf").addEventListener("click",async e=>{
+  const b=e.currentTarget;
+  const w=window.open("","_blank");
+  if(!w)return toast("اجازه باز شدن پنجره چاپ را فعال کنید");
+  b.disabled=true;
+  try{
+    w.document.body.textContent="در حال آماده‌سازی گزارش...";
+    const data=await gatherAll();
+    const names={products:"کالاها",models:"مدل‌ها",invoices:"خریدها",settings:"تنظیمات",units:"موجودی تکی",sales:"فروش‌ها",repairs:"تعمیرات",expenses:"هزینه‌ها",shopcosts:"هزینه‌های مغازه",payments:"پرداخت‌ها",customers:"مشتریان",withdrawals:"برداشت‌ها",personpay:"پرداخت اشخاص",photos:"تصاویر کالا",repairphotos:"تصاویر تعمیر"};
+    const clean=(v,k="")=>{
+      if(/token|password|secret|api.?key|pin/i.test(k))return "[حذف شده]";
+      if(typeof v==="string"&&(/^(data:|blob:)/i.test(v)||v.length>5000))return "[پیوست یا متن بلند؛ در بک‌آپ JSON]";
+      if(Array.isArray(v))return v.map(x=>clean(x));
+      if(v&&typeof v==="object")return Object.fromEntries(Object.entries(v).map(([a,x])=>[a,clean(x,a)]));
+      return v;
+    };
+    const sections=BK.map(c=>'<section><h2>'+esc(names[c])+' ('+fmt(Object.keys(data[c]).length)+')</h2>'+Object.entries(data[c]).map(([id,v])=>'<article><b>'+esc(id)+'</b><dl>'+Object.entries(clean(v)).map(([k,x])=>'<dt>'+esc(k)+'</dt><dd>'+esc(typeof x==="object"?JSON.stringify(x):x)+'</dd>').join("")+'</dl></article>').join("")+'</section>').join("");
+    w.document.open();
+    w.document.write('<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>گزارش حسابداری '+esc(todayISO())+'</title><style>body{font:14px Tahoma,Arial,sans-serif;color:#111;margin:20px}h2{border-bottom:1px solid #777}article{border:1px solid #ccc;padding:8px;margin:8px 0}dl{margin:4px 0}dt{font-weight:bold}dd{margin:0 12px 5px;overflow-wrap:anywhere;white-space:pre-wrap}button{padding:10px}@page{size:A4;margin:12mm}@media print{button{display:none}h2{break-after:avoid}dt{break-after:avoid}}</style></head><body><button id="print">چاپ / ذخیره PDF</button><h1>'+esc(settings().shopName)+' — گزارش حسابداری</h1><p>'+esc(faDate(todayISO()))+' | اطلاعات موجود در دستگاه؛ برای بازیابی از JSON استفاده کنید. محرمانه.</p>'+sections+'</body></html>');
+    w.document.close();
+    w.document.getElementById("print").addEventListener("click",()=>w.print());
+  }catch(err){w.close();toast("گزارش آماده نشد؛ اتصال را بررسی کنید")}
+  finally{b.disabled=false}
+});
 $("#bk-file").addEventListener("change",async e=>{
   const f=e.target.files[0];e.target.value="";if(!f)return;
   try{
     const j=JSON.parse(await f.text());
-    if(!j||j.app!=="anbar"||!j.collections)throw 0;
+    if(!j||j.app!=="anbar"||j.v!==1||!j.collections||typeof j.collections!=="object"||Array.isArray(j.collections))throw 0;
+    for(const [c,docs] of Object.entries(j.collections)){
+      if(!BK.includes(c)||!docs||typeof docs!=="object"||Array.isArray(docs))throw 0;
+      for(const [id,doc] of Object.entries(docs))if(!id||/[\/\\]/.test(id)||["__proto__","constructor","prototype"].includes(id)||!doc||typeof doc!=="object"||Array.isArray(doc))throw 0;
+    }
     restoreData=j;renderRestore();
   }catch(err){restoreData=null;renderRestore();toast("این فایل، بک‌آپ این برنامه نیست")}
 });
@@ -3013,8 +3042,12 @@ $("#bk-restore").addEventListener("click",async e=>{
   const b=e.target.closest("[data-bk]");if(!b)return;
   if(b.dataset.bk==="cancel"){restoreData=null;renderRestore();return}
   if(b.dataset.bk==="go"&&restoreData){
+    if(!db||!dl)return toast("اتصال پایگاه داده و امکان ذخیره فایل لازم است");
+    if(!confirm("موارد هم‌شناسه جایگزین می‌شوند. ابتدا نسخه پشتیبان فعلی ذخیره خواهد شد. ادامه؟"))return;
     b.disabled=true;let n=0;
     try{
+      const before=await gatherAll();
+      await dl.save({filename:"before-restore-"+todayISO()+".json",data:JSON.stringify({app:"anbar",v:1,at:new Date().toISOString(),collections:before})});
       for(const c of BK){
         const docs=restoreData.collections[c]||{};
         for(const id of Object.keys(docs)){
@@ -3022,7 +3055,7 @@ $("#bk-restore").addEventListener("click",async e=>{
           n++;
         }
       }
-      toast("بازیابی شد ("+fmt(n)+" سند)");
+      toast("بازیابی محلی انجام شد ("+fmt(n)+" سند)؛ وضعیت همگام‌سازی را بررسی کنید");
     }catch(err){toast("بازیابی کامل نشد")}
     restoreData=null;renderRestore();render();
   }
