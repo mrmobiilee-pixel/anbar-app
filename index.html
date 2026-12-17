@@ -63,6 +63,7 @@ label.f{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--mu
 .footbar{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;margin-top:14px}
 .grand{font-size:18px;font-weight:800}
 
+#pp-cart,#pp-list{overflow-x:auto}
 .tablebox{overflow-x:auto;border:1px solid var(--line);border-radius:12px;background:var(--surface)}
 table{border-collapse:collapse;width:100%;min-width:760px}
 th{font-size:12px;color:var(--muted);font-weight:500;text-align:right;padding:10px 12px;border-bottom:1px solid var(--line);white-space:nowrap}
@@ -566,6 +567,12 @@ const DEF={owner:"mrmobiilee-pixel",repo:"anbar-data",branch:"main"};
 const tree=new Map();      // path -> sha (remote truth)
 const data=new Map();      // path -> parsed object (cached) | null when deleted locally
 const pending=new Map();   // path -> object | null (local, unflushed or in flight)
+// Preserve the version edited offline even when a subsequent poll updates tree.
+const bases=new Map();
+function stage(path,value){
+  if(!pending.has(path))bases.set(path,tree.get(path)||null);
+  pending.set(path,value);
+}
 const listeners=new Map(); // collection -> Set(cb)
 let treeEtag=null,started=false,flushing=false,flushTimer=null,lastErr=null,authBad=false;
 const canSync=()=>!!(cfg&&cfg.token&&!authBad);
@@ -641,9 +648,9 @@ function saveCfg(c){const t=JSON.stringify(c);try{localStorage.setItem(CFG_KEY,t
 async function pollOnce(){
   const h={};if(treeEtag)h["If-None-Match"]=treeEtag;
   const res=await gh("GET","/git/trees/"+encodeURIComponent(cfg.branch)+"?recursive=1",null,h);
+  if(res.status===304){status.ok=true;return false}
+  if(res.json.truncated||!Array.isArray(res.json.tree))throw new Error("Incomplete remote tree");
   status.ok=true;
-  if(res.status===304)return false;
-  if(res.json.truncated)throw new Error("Incomplete remote tree");
   treeEtag=res.r.headers.get("etag");
   const next=new Map();
   (res.json.tree||[]).forEach(t=>{if(t.type==="blob"&&t.path.startsWith("data/"))next.set(t.path,t.sha)});
@@ -669,7 +676,7 @@ async function pollLoop(){
     }catch(e){status.ok=false;if(e.status===401)authBad=true;ping(false)}
   }
 }
-function ping(ok){listeners.forEach(set=>set.forEach(cb=>{try{cb.ping&&cb.ping(ok!==false)}catch(e){}}))}
+function ping(){window.dispatchEvent(new Event("anbar-sync"))}
 document.addEventListener("visibilitychange",()=>{if(!document.hidden&&canSync()&&started)pollNow()});
 window.addEventListener("online",()=>{if(canSync()&&started){pollNow();scheduleFlush(50)}});
 async function pollNow(){
@@ -690,14 +697,23 @@ async function flush(){
         const ref=await gh("GET","/git/ref/heads/"+encodeURIComponent(cfg.branch));
         const head=ref.json.object.sha;
         const com=await gh("GET","/git/commits/"+head);
+        // Compare against the exact parent of this commit, including on retry.
+        const remote=await gh("GET","/git/trees/"+com.json.tree.sha+"?recursive=1");
+        if(remote.json.truncated||!Array.isArray(remote.json.tree))throw new Error("Incomplete remote tree");
+        const current=new Map(remote.json.tree.map(t=>[t.path,t.sha]));
         const entries=[];
         await mapPool(Array.from(batch),4,async([p,o])=>{
-          if(o===null){if(tree.has(p))entries.push({path:p,mode:"100644",type:"blob",sha:null});return}
+          if(o===null){if(current.has(p))entries.push({path:p,mode:"100644",type:"blob",sha:null});return}
           const text=JSON.stringify(o);
           const b=await gh("POST","/git/blobs",{content:text,encoding:"utf-8"});
           entries.push({path:p,mode:"100644",type:"blob",sha:b.json.sha});
           batch.set(p,{text,sha:b.json.sha,o});
         });
+        status.conflict=entries.some(({path,sha})=>{
+          const latest=current.get(path)||null;
+          return latest!==bases.get(path)&&latest!==sha;
+        });
+        if(status.conflict)throw new Error("Conflicting edits");
         if(entries.length){
           const tr=await gh("POST","/git/trees",{base_tree:com.json.tree.sha,tree:entries});
           const nc=await gh("POST","/git/commits",{message:"update "+entries.length+" file(s)",tree:tr.json.sha,parents:[head]});
@@ -708,12 +724,13 @@ async function flush(){
           if(pending.get(p)===undefined)return;
           // clear only if unchanged since the batch started
           const cur=pending.get(p);
-          if(v===null?cur===null:(cur===v.o))pending.delete(p);
+          if(v===null?cur===null:(cur===v.o)){pending.delete(p);bases.delete(p)}
+          else bases.set(p,tree.get(p)||null);
         });
-        treeEtag=null;saveTree();status.ok=true;lastErr=null;
+        persistPending();treeEtag=null;saveTree();status.ok=true;lastErr=null;
         break;
       }catch(e){
-        if(e.status===422||e.status===409){await new Promise(r=>setTimeout(r,300+attempt*400));continue}
+        if(attempt<5&&(e.status===422||e.status===409)){await new Promise(r=>setTimeout(r,300+attempt*400));continue}
         throw e;
       }
     }
@@ -721,7 +738,7 @@ async function flush(){
     lastErr=e;status.ok=false;
     if(e.status===401)authBad=true;
     ping(false);
-    flushing=false;if(pending.size)setTimeout(()=>scheduleFlush(0),8000);
+    flushing=false;if(pending.size&&!status.conflict)setTimeout(()=>scheduleFlush(0),8000);
     status.pending=pending.size;return;
   }
   flushing=false;status.pending=pending.size;
@@ -731,8 +748,14 @@ async function flush(){
 window.addEventListener("beforeunload",e=>{if(pending.size){e.preventDefault();e.returnValue=""}});
 /* a batch is persisted locally too so a closed tab does not lose edits */
 const PKEY="anbar_gh_pending";
-function persistPending(){try{const o={};pending.forEach((v,p)=>{o[p]=v});localStorage.setItem(PKEY,JSON.stringify(o))}catch(e){}}
-function restorePending(){try{const o=JSON.parse(localStorage.getItem(PKEY)||"null");if(o)Object.keys(o).forEach(p=>pending.set(p,o[p]))}catch(e){}}
+function persistPending(){try{localStorage.setItem(PKEY,JSON.stringify({edits:Array.from(pending),bases:Array.from(bases)}))}catch(e){}}
+function restorePending(){try{const o=JSON.parse(localStorage.getItem(PKEY)||"null");if(o){
+  if(Array.isArray(o.edits)){
+    for(const [path,sha] of o.bases)bases.set(path,sha);
+    for(const [path,value] of o.edits)pending.set(path,value);
+  }else Object.keys(o).forEach(p=>stage(p,o[p]));
+  status.pending=pending.size;
+}}catch(e){}}
 
 /* ---- Firestore-like facade ---- */
 function autoId(){const a="abcdefghijklmnopqrstuvwxyz0123456789";let s="";const r=crypto.getRandomValues(new Uint8Array(16));r.forEach(b=>s+=a[b%a.length]);return s}
@@ -745,11 +768,11 @@ function docRef(c,id){
     },
     async set(o){
       const v=JSON.parse(JSON.stringify(o));
-      const p=pathOf(c,id);pending.set(p,v);data.set(p,v);status.pending=pending.size;persistPending();
+      const p=pathOf(c,id);stage(p,v);data.set(p,v);status.pending=pending.size;persistPending();
       emit(c);scheduleFlush();
     },
     async delete(){
-      const p=pathOf(c,id);pending.set(p,null);data.delete(p);status.pending=pending.size;persistPending();
+      const p=pathOf(c,id);stage(p,null);data.delete(p);status.pending=pending.size;persistPending();
       emit(c);scheduleFlush();
     }
   };
@@ -768,7 +791,7 @@ const dbApi={
       },
       onSnapshot(ok,err){
         let set=listeners.get(c);if(!set){set=new Set();listeners.set(c,set)}
-        const rec={ok,err,ping:okk=>{}};
+        const rec={ok,err};
         set.add(rec);
         collectionDocs(c).then(docs=>{try{ok({docs,size:docs.length})}catch(e){console.error(e)}},e=>err&&err(e));
         return ()=>set.delete(rec);
@@ -776,8 +799,7 @@ const dbApi={
     };
   }
 };
-/* persist the unflushed queue after each flush as well */
-const _flush=flush;
+
 
 /* ---- setup screen ---- */
 function css(){
@@ -797,15 +819,23 @@ function askToken(msg,canCancel){
     const c=cfg||DEF;
     d.innerHTML='<div class="b"><h1>اتصال به اطلاعات فروشگاه</h1><p>برای هم‌گام شدن این دستگاه با بقیه‌ی دستگاه‌ها، «توکن دسترسی» را یک بار وارد کنید. این توکن فقط روی همین دستگاه ذخیره می‌شود.</p>'+
     '<input id="gh-tok" type="password" autocomplete="off" placeholder="github_pat_..."><div class="e" id="gh-err">'+(msg||"")+'</div>'+
-    '<details><summary>تنظیمات پیشرفته</summary><input id="gh-own" value="'+c.owner+'"><input id="gh-rep" value="'+c.repo+'"></details>'+
+    '<details><summary>تنظیمات پیشرفته</summary><input id="gh-own" ><input id="gh-rep" ></details>'+
     '<button id="gh-go">اتصال</button>'+(canCancel?'<button id="gh-no" style="background:#e8edf0;color:#18232b;margin-top:8px">بعداً</button>':'')+'</div>';
     document.body.appendChild(d);
+    d.querySelector("#gh-own").value=c.owner;
+    d.querySelector("#gh-rep").value=c.repo;
     const go=async()=>{
       const tok=d.querySelector("#gh-tok").value.trim();
       if(!tok){d.querySelector("#gh-err").textContent="توکن را وارد کنید";return}
       const nc={token:tok,owner:d.querySelector("#gh-own").value.trim()||DEF.owner,repo:d.querySelector("#gh-rep").value.trim()||DEF.repo,branch:DEF.branch};
       d.querySelector("#gh-go").disabled=true;d.querySelector("#gh-err").textContent="در حال بررسی…";
-      const old=cfg;cfg=nc;
+      const old=cfg;
+      if(pending.size&&old&&(nc.repo!==old.repo||nc.owner!==old.owner||nc.branch!==old.branch)){
+        d.querySelector("#gh-go").disabled=false;
+        d.querySelector("#gh-err").textContent="تا ارسال تغییرات محلی، مخزن را عوض نکنید.";
+        return;
+      }
+      cfg=nc;
       try{authBad=false;await pollOnce();saveCfg(nc);d.remove();res(true)}
       catch(e){cfg=old;if(e.status===401&&old&&old.token)authBad=true;d.querySelector("#gh-go").disabled=false;d.querySelector("#gh-err").textContent=(e.status===401||e.status===403||e.status===404)?"توکن معتبر نیست یا به مخزن اطلاعات دسترسی ندارد.":"اتصال برقرار نشد: "+e.message}
     };
@@ -820,21 +850,24 @@ async function connect(){
   window.__dbPending=true;
   try{
     idb=await idbOpen();
-    restorePending();
     try{if(navigator.storage&&navigator.storage.persist)navigator.storage.persist()}catch(e){}
     if(!cfg||!cfg.token){const s=await idbGet("__cfg");if(s){try{cfg=JSON.parse(s);localStorage.setItem(CFG_KEY,s)}catch(e){}}}
     else idbPut("__cfg",JSON.stringify(cfg));
     let hasCache=false;
     const ct=await idbGet("__tree");
     if(ct){try{const o=JSON.parse(ct);o.e.forEach(([p,sh])=>tree.set(p,sh));treeEtag=o.etag||null;hasCache=tree.size>0}catch(e){}}
+    restorePending();
     if(cfg&&cfg.token){
       const pr=pollOnce();
       const r=await Promise.race([pr.then(()=>1,e=>e),new Promise(x=>setTimeout(()=>x(0),6000))]);
-      if(r===0){pr.then(cols=>{if(cols&&cols.size)cols.forEach(c=>emit(c))},()=>{})}
+      if(r===0){
+        if(!hasCache)await pr.catch(e=>{if(e.status===401)authBad=true});
+        else pr.then(cols=>{if(cols&&cols.size)cols.forEach(c=>emit(c))},()=>{});
+      }
       else if(r&&r.status===401)authBad=true;
     }
     /* the token is requested only at first setup; afterwards the app opens from the local cache */
-    if(!hasCache&&(!cfg||!cfg.token||authBad))await askToken(authBad?"توکن قبلی کار نمی‌کند؛ توکن جدید وارد کنید.":"");
+    if(!hasCache&&!status.ok)await askToken(authBad?"توکن قبلی کار نمی‌کند؛ توکن جدید وارد کنید.":"");
     started=true;pollLoop();
     if(pending.size)scheduleFlush(500);
     setTimeout(syncButton,300);
@@ -850,6 +883,7 @@ function syncButton(){
   let busy=false;
   const label=()=>{
     if(busy){b.textContent="… در حال همگام‌سازی";return}
+    if(status.conflict){b.textContent="⚠ تداخل تغییرات دو دستگاه؛ تغییرات محلی ارسال نشد";b.style.background="#fde4e1";return}
     if(!canSync()){b.textContent="🔑 همگام‌سازی"+(pending.size?" ("+pending.size+" تغییر)":"");b.style.background="#fff4d6";return}
     if(pending.size){b.textContent="⏳ "+pending.size+" تغییر در انتظار";b.style.background="#fff4d6";return}
     if(!status.ok){b.textContent="⚠ آفلاین";b.style.background="#fde4e1";return}
@@ -857,6 +891,10 @@ function syncButton(){
   };
   b.onclick=async()=>{
     if(busy)return;
+    if(status.conflict&&confirm("تغییرات دو دستگاه روی یک سند تداخل دارند. نسخه محلی را برای بررسی دستی ذخیره کنید؟ فایل محرمانه است و جایگزین بک‌آپ کامل نیست.")){
+      await downloads.save({filename:"unsynced-edits.json",data:JSON.stringify({edits:Array.from(pending),bases:Array.from(bases)})});
+      return;
+    }
     try{
       if(!canSync()){busy=true;label();const ok=await askToken("",true);busy=false;if(!ok){label();return}busy=true;label();listeners.forEach((_,c)=>emit(c));scheduleFlush(0)}
       else{busy=true;label();const cols=await pollOnce();if(cols&&cols.size)for(const c of cols)await emit(c);scheduleFlush(0)}
@@ -879,7 +917,8 @@ window.claude={use:async n=>n==="db"?connect():n==="downloads"?downloads:null};
 window.__ghTest={dbApi,tree,pending,flush,pollOnce};
 window.__backupSnapshot=async function(collections){
   if(!canSync()||flushing||pending.size)throw new Error("Sync required");
-  await pollOnce();
+  const changed=await pollOnce();
+  if(changed)for(const c of changed)await emit(c);
   if(flushing||pending.size)throw new Error("Pending edits");
   const snapshot=Array.from(tree);
   const out=Object.create(null);
@@ -1488,7 +1527,8 @@ async function ensureShopDue(){
 async function syncShopDue(){
   const total=shopMonthly();
   for(const p of payList()){
-    if(p.src==="shop"&&p.status==="pending"&&p.amount!==total&&total>0){
+    if(p.src==="shop"&&p.status==="pending"&&p.due===nextMonthFirst(todayISO())&&p.amount!==total){
+      if(!total){await del("payments",p.id);continue}
       const {id,...rest}=p;await put("payments",id,Object.assign(rest,{amount:total}));
     }
   }
@@ -1584,7 +1624,7 @@ $("#manual-form").addEventListener("submit",async e=>{
   const name=$("#m-name").value.trim(),model=$("#m-model").value.trim();
   const qty=parseNum($("#m-qty").value),cost=parseNum($("#m-cost").value),sale=parseNum($("#m-sale").value);
   if(!name||!model)return toast("نام و مدل کالا را بنویسید");
-  if(!(qty>0))return toast("تعداد باید بیشتر از صفر باشد");
+  if(!Number.isSafeInteger(qty)||qty<1)return toast("تعداد باید عدد صحیح مثبت باشد");
   if(!(cost>0))return toast("قیمت خرید را وارد کنید");
   const btn=e.submitter;if(btn)btn.disabled=true;
   try{
@@ -1614,7 +1654,7 @@ $("#stock-box").addEventListener("click",async e=>{
   if(act==="del-yes"){confirming=null;await del("products",id);await deletePhotos(id);return toast("کالا حذف شد")}
   if(act==="save"&&p){
     const qty=parseNum($(".e-qty",tr).value),cost=parseNum($(".e-cost",tr).value),sale=parseNum($(".e-sale",tr).value);
-    if(!(qty>=0))return toast("تعداد معتبر نیست");
+    if(!Number.isSafeInteger(qty)||qty<0)return toast("تعداد معتبر نیست");
     if(!(cost>0))return toast("قیمت خرید معتبر نیست");
     const changed=Math.round(cost)!==Math.round(p.lastCost);
     const code=$(".e-code",tr).value.trim();
@@ -1708,7 +1748,7 @@ $("#inv-form").addEventListener("submit",async e=>{
   if(!lines.length)return toast("حداقل یک کالا وارد کنید");
   for(const l of lines){
     if(!l.name||!l.model)return toast("نام و مدل همه‌ی ردیف‌ها را بنویسید");
-    if(!(l.qty>0)||!(l.cost>0))return toast("تعداد و قیمت همه‌ی ردیف‌ها را وارد کنید");
+    if(!Number.isSafeInteger(l.qty)||l.qty<1||(l.unit&&l.qty!==1)||!(l.cost>0))return toast("تعداد و قیمت همه‌ی ردیف‌ها را وارد کنید");
     const cm=l.code?codeConflict(l.name,l.model,l.code,l.unit,null):"";
     if(cm)return toast(cm);
   }
@@ -1906,7 +1946,7 @@ $("#sell-form").addEventListener("submit",async e=>{
     if(!val&&!rawPrice)continue;
     const info=sellInfo(val,el),qty=parseNum($(".sl-qty",el).value),price=parseNum(rawPrice);
     if(!info)return toast(val==="x"?"نام و مدل کالای ثبت‌نشده را بنویسید":"کالای همه‌ی ردیف‌ها را انتخاب کنید");
-    if(!(qty>0)||!(price>=0))return toast("تعداد و قیمت نهایی را درست وارد کنید");
+    if(!Number.isSafeInteger(qty)||qty<1||!(price>=0)||!Number.isSafeInteger(qty*price))return toast("تعداد و قیمت نهایی را درست وارد کنید");
     const key=val==="x"?"x:"+keyOf(info.name,info.model):val;
     const sum=(used.get(key)||0)+qty;
     if(sum>info.avail)return toast("موجودی «"+info.name+"» کافی نیست");
@@ -1953,7 +1993,7 @@ $("#sell-form").addEventListener("submit",async e=>{
     for(const it of items){
       if(it.kind!=="p"||!(it.price>it.ref))continue;
       const p=col.products.get(it.refId);
-      if(p)await put("products",it.refId,Object.assign({},p,{manualSale:it.price,updated:Date.now()}));
+      if(p&&it.price>(p.manualSale||0))await put("products",it.refId,Object.assign({},p,{manualSale:it.price,updated:Date.now()}));
     }
     for(const it of items){
       if(it.kind==="p"){
@@ -1994,10 +2034,15 @@ $("#sale-list").addEventListener("click",async e=>{
       for(const it of s.items||[]){
         if(it.kind==="p"){
           const p=col.products.get(it.refId);
-          if(p)await put("products",it.refId,Object.assign({},p,{qty:p.qty+(it.taken!=null?it.taken:it.qty),updated:Date.now()}));
+          const returned=it.taken??it.qty;
+          if(p&&returned>0){
+            const qty=p.qty+returned;
+            const avgCost=(p.qty*p.avgCost+returned*(it.cost??p.avgCost))/qty;
+            await put("products",it.refId,Object.assign({},p,{qty,avgCost,updated:Date.now()}));
+          }
         }else{
           const u=col.units.get(it.refId);
-          if(u)await put("units",it.refId,Object.assign({},u,{status:"stock",saleId:"",soldPrice:0}));
+          if(u&&u.saleId===id)await put("units",it.refId,Object.assign({},u,{status:"stock",saleId:"",soldPrice:0}));
         }
       }
     }
@@ -2105,12 +2150,13 @@ function buildInstallments(remaining,n){
   return Array.from({length:n},(_,i)=>each+(i>=n-extra?1:0));
 }
 function instInputs(){
-  return {down:parseNum($("#sl-down").value)||0,n:Math.round(parseNum($("#sl-n").value)),
-    iv:Math.round(parseNum($("#sl-iv").value)),pct:parseNum($("#sl-mk").value)||0};
+  const optional=id=>$(id).value.trim()?parseNum($(id).value):0;
+  return {down:optional("#sl-down"),n:parseNum($("#sl-n").value),
+    iv:parseNum($("#sl-iv").value),pct:optional("#sl-mk")};
 }
 function planFor(goods){
   const i=instInputs();
-  if(!(i.n>=1&&i.n<=60)||!(i.iv>=1&&i.iv<=12)||i.down<0||i.down>goods||i.pct<0||!(goods>0))return null;
+  if(!Number.isInteger(i.iv)||!Number.isFinite(i.pct)||!Number.isSafeInteger(i.down)||!(i.n>=1&&i.n<=60)||!(i.iv>=1&&i.iv<=12)||i.down<0||i.down>goods||i.pct<0||!(goods>0))return null;
   const financed=goods-i.down,markup=Math.round(financed*i.pct/100),remaining=financed+markup;
   const amounts=buildInstallments(remaining,i.n);
   if(amounts.length!==i.n)return null;
@@ -2462,10 +2508,8 @@ function renderCosts(){
 function renderReport(){
   const today=todayISO(),j=gToJ(today),first=jToG(j.y,j.m,1),n=daysBetween(first,today)+1,daily=dailyShopCost(today);
   const rows=[];let monthNet=0,monthSales=0,monthShop=0,monthBuy=0;
-  const ss=settings().shopStart;
   for(let i=0;i<n;i++){
     const iso=addDays(first,i);
-    if(ss&&iso<ss)continue;
     const s=daySales(iso),rp=dayRepairProfit(iso),dc=dailyShopCost(iso)+dayShopExtra(iso),net=s.profit+rp-dc,buy=dayPurchases(iso);
     monthNet+=net;monthSales+=s.total;monthShop+=dc;monthBuy+=buy;
     rows.push({iso,s,rp,dc,net,buy});
@@ -3014,7 +3058,7 @@ $("#bk-pdf").addEventListener("click",async e=>{
     const data=await gatherAll();
     const names={products:"کالاها",models:"مدل‌ها",invoices:"خریدها",settings:"تنظیمات",units:"موجودی تکی",sales:"فروش‌ها",repairs:"تعمیرات",expenses:"هزینه‌ها",shopcosts:"هزینه‌های مغازه",payments:"پرداخت‌ها",customers:"مشتریان",withdrawals:"برداشت‌ها",personpay:"پرداخت اشخاص",photos:"تصاویر کالا",repairphotos:"تصاویر تعمیر"};
     const clean=(v,k="")=>{
-      if(/token|password|secret|api.?key|pin/i.test(k))return "[حذف شده]";
+      if(/token|password|secret|api.?key|pin|^auth$|^hash$|^salt$/i.test(k))return "[حذف شده]";
       if(typeof v==="string"&&(/^(data:|blob:)/i.test(v)||v.length>5000))return "[پیوست یا متن بلند؛ در بک‌آپ JSON]";
       if(Array.isArray(v))return v.map(x=>clean(x));
       if(v&&typeof v==="object")return Object.fromEntries(Object.entries(v).map(([a,x])=>[a,clean(x,a)]));
@@ -3028,14 +3072,42 @@ $("#bk-pdf").addEventListener("click",async e=>{
   }catch(err){w.close();toast("گزارش آماده نشد؛ اتصال را بررسی کنید")}
   finally{b.disabled=false}
 });
+function validateBackupDoc(c,doc){
+  const record=x=>x&&typeof x==="object"&&!Array.isArray(x);
+  const dates={sales:"date",invoices:"date",expenses:"date",payments:"due",withdrawals:"date",personpay:"date",repairs:"date"};
+  if(dates[c]&&!doc[dates[c]])throw 0;
+  if(["sales","invoices","withdrawals"].includes(c)&&!Array.isArray(doc.items))throw 0;
+  if(["models","products","units"].includes(c)&&typeof doc.name!=="string")throw 0;
+  if(c==="products"&&(!Number.isSafeInteger(doc.qty)||doc.qty<0))throw 0;
+  if(c==="payments"&&(!(doc.amount>0)||Object.hasOwn(doc,"id")))throw 0;
+  if(c==="units"&&!Array.isArray(doc.costs))throw 0;
+  if(c==="models"&&!Number.isFinite(doc.pct))throw 0;
+  function check(obj){
+    for(const [key,value] of Object.entries(obj)){
+      if(["__proto__","constructor","prototype"].includes(key))throw 0;
+      if(["items","costs","tiers"].includes(key)&&(!Array.isArray(value)||!value.every(record)))throw 0;
+      if(key==="imgs"&&(!Array.isArray(value)||!value.every(x=>typeof x==="string")))throw 0;
+      if(["qty","price","cost","avgCost","lastCost","monthly","pct","manualSale","total","amount","profit","parts"].includes(key)&&!Number.isFinite(value))throw 0;
+      if(["date","due","deliveredDate","shopStart","doneDate"].includes(key)&&value){
+        if(typeof value!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(value)||isoOf(tsOf(value))!==value)throw 0;
+      }
+      if(value&&typeof value==="object")check(value);
+    }
+  }
+  check(doc);
+}
 $("#bk-file").addEventListener("change",async e=>{
   const f=e.target.files[0];e.target.value="";if(!f)return;
   try{
     const j=JSON.parse(await f.text());
     if(!j||j.app!=="anbar"||j.v!==1||!j.collections||typeof j.collections!=="object"||Array.isArray(j.collections)||(j.at!=null&&(typeof j.at!=="string"||!Number.isFinite(Date.parse(j.at)))))throw 0;
+    if(!Object.keys(j.collections).length)throw 0;
     for(const [c,docs] of Object.entries(j.collections)){
       if(!BK.includes(c)||!docs||typeof docs!=="object"||Array.isArray(docs))throw 0;
-      for(const [id,doc] of Object.entries(docs))if(!id||/[\/\\]/.test(id)||["__proto__","constructor","prototype"].includes(id)||!doc||typeof doc!=="object"||Array.isArray(doc))throw 0;
+      for(const [id,doc] of Object.entries(docs)){
+        if(!/^[a-zA-Z0-9_-]+$/.test(id)||["__proto__","constructor","prototype"].includes(id)||!doc||typeof doc!=="object"||Array.isArray(doc))throw 0;
+        validateBackupDoc(c,doc);
+      }
     }
     restoreData=j;renderRestore();
   }catch(err){restoreData=null;renderRestore();toast("این فایل، بک‌آپ این برنامه نیست")}
@@ -3046,20 +3118,24 @@ $("#bk-restore").addEventListener("click",async e=>{
   if(b.dataset.bk==="go"&&restoreData){
     if(!db||!dl)return toast("اتصال پایگاه داده و امکان ذخیره فایل لازم است");
     if(!confirm("موارد هم‌شناسه جایگزین می‌شوند. ابتدا نسخه پشتیبان فعلی ذخیره خواهد شد. ادامه؟"))return;
+    const selected=restoreData;
+    $("#bk-file").disabled=true;
     b.disabled=true;let n=0;
     try{
       const before=await gatherAll();
       await dl.save({filename:"before-restore-"+todayISO()+".json",data:JSON.stringify({app:"anbar",v:1,at:new Date().toISOString(),collections:before})});
       for(const c of BK){
-        const docs=restoreData.collections[c]||{};
+        const docs=selected.collections[c]||{};
         for(const id of Object.keys(docs)){
-          if(db)await db.collection(c).doc(id).set(docs[id]);else if(col[c])col[c].set(id,docs[id]);
+          const doc=docs[id];
+          if(c==="settings"&&id==="main"&&settings().auth)doc.auth=settings().auth;
+          await db.collection(c).doc(id).set(doc);
           n++;
         }
       }
       toast("بازیابی محلی انجام شد ("+fmt(n)+" سند)؛ وضعیت همگام‌سازی را بررسی کنید");
     }catch(err){toast("بازیابی کامل نشد")}
-    restoreData=null;renderRestore();render();
+    $("#bk-file").disabled=false;restoreData=null;renderRestore();render();
   }
 });
 
@@ -3174,7 +3250,7 @@ let clConfirm=null;
 function findCustomer(name,phone){
   const p=digitsOf(phone),n=norm(name);
   for(const [id,c] of col.customers){if(p&&digitsOf(c.phone)===p)return id}
-  if(n)for(const [id,c] of col.customers){if(norm(c.name)===n)return id}
+  if(n)for(const [id,c] of col.customers){if(norm(c.name)===n&&(!p||!digitsOf(c.phone)))return id}
   return "";
 }
 async function touchCustomer(name,phone){
@@ -3192,12 +3268,12 @@ async function touchCustomer(name,phone){
 }
 function custStats(id,c){
   const n=norm(c.name),p=digitsOf(c.phone);
-  const sales=Array.from(col.sales).filter(([,s])=>s.custId===id||(n&&norm(s.customer)===n));
+  const sales=Array.from(col.sales).filter(([,s])=>s.custId?s.custId===id:(digitsOf(s.phone)?p&&digitsOf(s.phone)===p:n&&norm(s.customer)===n));
   const ids=new Set(sales.map(x=>x[0]));
   const total=sales.reduce((a,[,s])=>a+(Number(s.total)||0),0);
   const last=sales.reduce((a,[,s])=>s.date>a?s.date:a,"");
   const open=Array.from(col.payments).filter(([,x])=>x.src==="sale"&&x.dir==="in"&&x.status==="pending"&&ids.has(x.refId)).reduce((a,[,x])=>a+(Number(x.amount)||0),0);
-  const reps=Array.from(col.repairs).filter(([,r])=>(p&&digitsOf(r.phone)===p)||(n&&norm(r.cust)===n)).length;
+  const reps=Array.from(col.repairs).filter(([,r])=>digitsOf(r.phone)&&p?digitsOf(r.phone)===p:n&&norm(r.cust)===n).length;
   return {total,count:sales.length,last,open,reps};
 }
 function tierFor(c,total){
@@ -3303,7 +3379,7 @@ async function pdfToCanvases(file,maxPages){
     await loadScript("https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js");
     window.pdfjsLib.GlobalWorkerOptions.workerSrc="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
   }
-  const pdf=await window.pdfjsLib.getDocument({data:await file.arrayBuffer()}).promise,out=[];
+  const pdf=await window.pdfjsLib.getDocument({data:await file.arrayBuffer(),isEvalSupported:false}).promise,out=[];
   for(let i=1;i<=Math.min(pdf.numPages,maxPages);i++){
     const pg=await pdf.getPage(i),v0=pg.getViewport({scale:1}),k=1400/Math.max(v0.width,v0.height);
     const v=pg.getViewport({scale:k}),c=document.createElement("canvas");
@@ -3434,6 +3510,7 @@ function setLocked(on){
 function lockHtml(){
   const m=lockState.mode;
   if(m==="wait")return '<h1>انبار و قیمت فروش</h1><div class="sub">در حال بارگذاری…</div>';
+  if(m==="unavailable")return "<h1>اتصال برقرار نشد</h1><p>اتصال را بررسی کنید و صفحه را دوباره بارگذاری کنید.</p>";
   if(m==="nocrypto")return '<h1>قفل در دسترس نیست</h1><div class="sub">این مرورگر امکان رمزگذاری ندارد.</div>';
   const setup=m==="setup";
   return "<h1>"+(setup?"ساخت نام کاربری و رمز":"ورود")+'</h1><div class="sub">'+(setup?"برای اولین بار نام کاربری و رمز دلخواه را انتخاب کنید. بعداً از تب «درصد سود مدل‌ها» قابل تغییر است.":"نام کاربری و رمز را وارد کنید.")+"</div>"+
@@ -3449,7 +3526,7 @@ function renderLock(){
   let mode;
   if(!window.crypto||!crypto.subtle)mode="nocrypto";
   else if(db&&loaded.settings)mode=a?"login":"setup";
-  else if(!db&&!window.__dbPending&&Date.now()-lockState.startedAt>4000){setLocked(false);return}
+  else if(!db&&!window.__dbPending&&Date.now()-lockState.startedAt>4000)mode="unavailable";
   else mode="wait";
   if(mode==="login"){
     const tok=store.get("s",AUTH_KEY)||store.get("l",AUTH_KEY);
@@ -3511,13 +3588,20 @@ setInterval(renderLock,1500);
 let lastSync=0;
 function syncMark(ok){
   const el=$("#sync-st");if(!el)return;
-  if(ok)lastSync=Date.now();
+  const state=window.__ghStatus;
+  if(state.conflict||state.pending){
+    el.hidden=false;el.className="pill low";
+    el.textContent=state.conflict?"تداخل تغییرات؛ همگام‌سازی متوقف شد":fmt(state.pending)+" تغییر در انتظار ارسال";
+    return;
+  }
+  if(ok&&state.ok)lastSync=Date.now();
   el.hidden=false;
-  const off=!ok||(typeof navigator!=="undefined"&&navigator.onLine===false);
+  const off=!ok||!state.ok||(typeof navigator!=="undefined"&&navigator.onLine===false);
   el.className="pill"+(off?" low":"");
   const t=new Date(lastSync||Date.now());
   el.textContent=off?"بدون اتصال؛ تغییرات بعد از اتصال همگام می‌شود":"همگام با همه‌ی دستگاه‌ها · "+t.toLocaleTimeString("fa-IR",{hour:"2-digit",minute:"2-digit"});
 }
+window.addEventListener("anbar-sync",()=>syncMark(window.__ghStatus.ok));
 window.addEventListener("online",()=>syncMark(true));
 window.addEventListener("offline",()=>syncMark(false));
 
@@ -3530,7 +3614,7 @@ function parseBulk(){
     const c=ln.split(/\t|\||;/).map(x=>x.trim());
     if(c.length<4){bad.push(i+1);return}
     const qty=parseNum(c[2]);let cost=parseNum(c[3]),sale=c[4]!=null&&c[4]!==""?parseNum(c[4]):0;
-    if(!c[0]||!c[1]||!(qty>0)||!(cost>0)){if(i===0&&!(qty>0))return;bad.push(i+1);return}
+    if(!c[0]||!c[1]||!Number.isSafeInteger(qty)||!(qty>0)||!(cost>0)){if(i===0&&!(qty>0))return;bad.push(i+1);return}
     if(rial){cost=cost/10;if(sale>0)sale=sale/10}
     rows.push({name:c[0],model:c[1],qty,cost:Math.round(cost),manualSale:sale>0?Math.round(sale):0});
   });
@@ -3669,8 +3753,13 @@ $("#pp-save").addEventListener("click",async()=>{
   const btn=$("#pp-save");btn.disabled=true;
   try{
     const items=ppCart.map(l=>({kind:l.kind,refId:l.refId,name:l.name,model:l.model,qty:l.qty,cost:l.cost}));
+    const reserved=new Map();
     for(const it of items){
-      if(it.kind==="p"){const p=col.products.get(it.refId);it.taken=Math.min(Math.max(0,p?p.qty:0),it.qty)}
+      const qty=(reserved.get(it.refId)||0)+it.qty;
+      const available=it.kind==="p"?col.products.get(it.refId)?.qty:(col.units.get(it.refId)?.status==="stock"?1:0);
+      if(!(available>=qty))return toast("موجودی تغییر کرده است؛ فهرست برداشت را بررسی کنید");
+      reserved.set(it.refId,qty);
+      if(it.kind==="p")it.taken=it.qty;
     }
     const total=items.reduce((s,i)=>s+i.qty*i.cost,0),id=newId("withdrawals");
     await put("withdrawals",id,{person:ppWho,date,items,total,note:$("#pp-note").value.trim(),created:Date.now()});
@@ -3697,7 +3786,7 @@ $("#pp-list").addEventListener("click",async e=>{
     const w=col.withdrawals.get(id);if(!w)return;
     for(const it of w.items){
       if(it.kind==="p"){const p=col.products.get(it.refId);if(p&&it.taken>0)await put("products",it.refId,Object.assign({},p,{qty:p.qty+it.taken,updated:Date.now()}))}
-      else{const u=col.units.get(it.refId);if(u&&u.status==="withdrawn")await put("units",it.refId,Object.assign({},u,{status:"stock",withdrawalId:undefined}))}
+      else{const u=col.units.get(it.refId);if(u&&u.status==="withdrawn"&&u.withdrawalId===id)await put("units",it.refId,Object.assign({},u,{status:"stock",withdrawalId:undefined}))}
     }
     await del("withdrawals",id);toast("حذف شد و کالا به انبار برگشت");
   }
