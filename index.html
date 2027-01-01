@@ -356,6 +356,17 @@ body.locked>*:not(#lock):not(#toast):not(#gh-setup):not(#gh-sync){display:none!i
   <!-- فاکتورها -->
   <section class="panel" id="p-invoices">
     <div class="seg"><button type="button" data-kind="buy" aria-pressed="true">فاکتورهای خرید</button><button type="button" data-kind="sell" aria-pressed="false">فاکتورهای فروش</button></div>
+    <details class="card" id="history">
+      <summary>سابقه قیمت خرید و فروش و رهگیری سریال</summary>
+      <div class="toolbar">
+        <input type="search" id="hist-item" placeholder="نام، مدل یا سریال کالا" aria-label="جستجوی کالا">
+        <input type="search" id="hist-who" placeholder="طرف حساب یا تلفن" aria-label="طرف حساب یا تلفن">
+        <select id="hist-type" aria-label="نوع فاکتور"><option value="">همه فاکتورها</option><option>خرید</option><option>نقدی</option><option>نسیه</option><option>اقساطی</option></select>
+      </div>
+      <p class="hint">قیمت واحد ثبت‌شده در ردیف فاکتور، به تومان · جدیدترین موارد در ابتدا</p>
+      <div class="tablebox" id="hist-results"></div>
+      <button type="button" class="btn ghost small" hidden id="hist-more">نمایش موارد بیشتر</button>
+    </details>
     <div id="inv-list"></div>
     <div id="sale-list" hidden></div>
   </section>
@@ -427,6 +438,12 @@ body.locked>*:not(#lock):not(#toast):not(#gh-setup):not(#gh-sync){display:none!i
       <input id="cr-q" type="search" placeholder="جست‌وجوی نام یا شماره همکار">
       <select id="cr-filter" style="max-width:200px"><option value="open">بدهکاران فعال</option><option value="all">همه‌ی حساب‌ها</option><option value="closed">حساب‌های تسویه‌شده</option></select>
     </div>
+    <details class="card" id="aging">
+      <summary>مانده باز به تفکیک سن بدهی</summary>
+      <p class="hint">بر اساس تاریخ ثبت بدهی تا امروز، بدون تعیین سررسید. جست‌وجوی نام و تلفن روی گزارش اعمال می‌شود. مبالغ به تومان است.</p>
+      <div class="toolbar"><label class="f">از تاریخ ثبت<input id="age-from" placeholder="سال/ماه/روز"></label><label class="f">تا تاریخ ثبت<input id="age-to" placeholder="سال/ماه/روز"></label></div>
+      <div id="age-results" class="tablebox"></div>
+    </details>
     <div id="cr-list"></div>
   </section>
 
@@ -1161,6 +1178,18 @@ async function nextInternalCode(){
   await put("settings","main",Object.assign({},settings(),{codeSeq:seq}));
   return code;
 }
+function duplicateSerial(lines,skipId){
+  const key=v=>norm(lat(v)).replace(/[\s-]/g,"");
+  const seen=new Set(stockUnits().filter(([id])=>id!==skipId).map(([,u])=>key(u.serial)).filter(Boolean));
+  for(const l of lines){
+    const k=key(l.serial);
+    if(!k)continue;
+    if(seen.has(k))return true;
+    seen.add(k);
+  }
+  return false;
+}
+const serialWarning="شناسه دستگاه در انبار یا همین فاکتور تکراری است";
 function codeConflict(name,model,code,isUnit,selfRef){
   const hit=findByCode(code);
   if(!hit)return "";
@@ -1451,7 +1480,33 @@ function renderInvoices(){
   }).join("");
 }
 
+let historyLimit=50;
+function priceHistory(){
+  if(!$("#history").open)return;
+  const clean=v=>norm(lat(v)),item=clean($("#hist-item").value),who=clean($("#hist-who").value),kind=$("#hist-type").value;
+  const rows=[];
+  for(const [buy,docs] of [[true,col.invoices],[false,col.sales]]){
+    for(const [id,d] of docs){
+      const type=buy?"خرید":d.mode==="credit"?"نسیه":d.mode==="inst"?"اقساطی":"نقدی";
+      const party=(buy?d.supplier:d.customer)||"";
+      if((kind&&type!==kind)||(who&&!clean(party+" "+(d.phone||(!buy&&col.customers.get(d.custId)?.phone)||"")).includes(who)))continue;
+      for(const i of d.items||[]){
+        const title=[i.name,i.model,i.serial].filter(Boolean).join(" · ");
+        if(item&&!clean(title).includes(item))continue;
+        rows.push({date:d.date||"",created:d.created||0,cells:[faDate(d.date),type,buy?(d.no||"—"):saleNoOf(id,d),party,title,fmt(i.qty),fmt(buy?i.cost:i.price)]});
+      }
+    }
+  }
+  rows.sort((a,b)=>b.date.localeCompare(a.date)||b.created-a.created);
+  $("#hist-results").innerHTML=rows.length?'<table><thead><tr><th>تاریخ</th><th>نوع</th><th>فاکتور</th><th>طرف حساب</th><th>کالا</th><th>تعداد</th><th>قیمت واحد</th></tr></thead><tbody>'+
+    rows.slice(0,historyLimit).map(r=>"<tr>"+r.cells.map(c=>"<td>"+esc(c)+"</td>").join("")+"</tr>").join("")+"</tbody></table>":'<div class="empty">ردیفی پیدا نشد.</div>';
+  $("#hist-more").hidden=rows.length<=historyLimit;
+}
+$("#history").addEventListener("toggle",priceHistory);
+$("#history").addEventListener("input",()=>{historyLimit=50;priceHistory()});
+$("#hist-more").addEventListener("click",()=>{historyLimit+=50;priceHistory()});
 function renderSales(){
+  priceHistory();
   const box=$("#sale-list");
   const list=Array.from(col.sales).sort((a,b)=>(b[1].date||"").localeCompare(a[1].date||"")||(b[1].created||0)-(a[1].created||0));
   if(!list.length){box.innerHTML='<div class="card empty">هنوز فروشی ثبت نشده است.</div>';return}
@@ -1669,7 +1724,8 @@ $("#manual-form").addEventListener("submit",async e=>{
   const btn=e.submitter;if(btn)btn.disabled=true;
   try{
     const code=$("#m-code").value.trim(),isUnit=$("#m-unit").checked;
-    const cmsg=code?codeConflict(name,model,code,isUnit,null):"";
+    if(isUnit&&duplicateSerial([{serial:$("#m-serial").value}]))return toast(serialWarning);
+    const cmsg=codeConflict(name,model,code||(isUnit?$("#m-serial").value:""),isUnit,null);
     if(cmsg){toast(cmsg)}else{
       const photos=await photoSet($("#m-photos").files);
       if(isUnit)await createUnit({name,model,serial:$("#m-serial").value,code,cost,manualSale:sale>0?sale:0,date:todayISO(),photos});
@@ -1678,7 +1734,7 @@ $("#manual-form").addEventListener("submit",async e=>{
       toast("کالا به انبار اضافه شد");
     }
   }catch(err){toast("ذخیره نشد، دوباره تلاش کنید")}
-  if(btn)btn.disabled=false;
+  finally{if(btn)btn.disabled=false}
 });
 
 /* ---------- stock table actions ---------- */
@@ -1786,10 +1842,16 @@ $("#inv-form").addEventListener("submit",async e=>{
   if(!supplier)return toast("نام فروشنده را بنویسید");
   if(!date)return needDate($("#i-date"),"تاریخ فاکتور");
   if(!lines.length)return toast("حداقل یک کالا وارد کنید");
+  if(duplicateSerial(lines.filter(l=>l.unit)))return toast(serialWarning);
+  const codes=new Map();
   for(const l of lines){
     if(!l.name||!l.model)return toast("نام و مدل همه‌ی ردیف‌ها را بنویسید");
     if(!Number.isSafeInteger(l.qty)||l.qty<1||(l.unit&&l.qty!==1)||!(l.cost>0))return toast("تعداد و قیمت همه‌ی ردیف‌ها را وارد کنید");
-    const cm=l.code?codeConflict(l.name,l.model,l.code,l.unit,null):"";
+    const code=l.code||(l.unit?l.serial:""),key=codeNorm(code);
+    const prev=codes.get(key);
+    if(prev&&(l.unit||prev.unit||keyOf(l.name,l.model)!==keyOf(prev.name,prev.model)))return toast("کد کالا در ردیف‌های فاکتور تکراری است");
+    if(key)codes.set(key,l);
+    const cm=codeConflict(l.name,l.model,code,l.unit,null);
     if(cm)return toast(cm);
   }
   const pays=readPayLines(date);
@@ -1908,6 +1970,7 @@ $("#units-box").addEventListener("click",async e=>{
   if(act==="u-del-yes"){uConfirm=null;await del("units",id);await deletePhotos(id);return toast("دستگاه حذف شد")}
   if(act==="u-save"&&u){
     const sale=parseNum($(".u-sale",tr).value),code=$(".e-code",tr).value.trim();
+    if(duplicateSerial([{serial:$(".u-serial",tr).value}],id))return toast(serialWarning);
     if(code){const msg=codeConflict(u.name,u.model,code,true,{kind:"u",id});if(msg)return toast(msg)}
     const ps=await photoSet($(".e-photos",tr).files);
     uEditing=null;
@@ -3898,6 +3961,29 @@ function creditGroups(){
   }
   return Array.from(groups.values()).sort((a,b)=>b.balance-a.balance||a.name.localeCompare(b.name,"fa"));
 }
+function renderAging(groups){
+  if(!$("#aging").open)return;
+  const box=$("#age-results"),a=$("#age-from"),b=$("#age-to"),from=readDate(a),to=readDate(b);
+  if((a.value.trim()&&!from)||(b.value.trim()&&!to)||(from&&to&&from>to)){
+    box.textContent="بازه تاریخ شمسی را بررسی کنید";return;
+  }
+  const today=todayISO(),total=[0,0,0,0,0],rows=[];
+  for(const g of groups){
+    const sums=[0,0,0,0,0];
+    for(const {doc} of g.entries){
+      const d=doc.date,bal=creditBalance(doc);
+      if(!bal||(from&&(!d||d<from))||(to&&(!d||d>to)))continue;
+      const age=d?daysBetween(d,today):NaN;
+      const k=!Number.isFinite(age)||age<0?3:age<=7?0:age<=30?1:2;
+      sums[k]+=bal;sums[4]+=bal;total[k]+=bal;total[4]+=bal;
+    }
+    if(sums[4])rows.push([g.name+(g.phone?" · "+g.phone:""),sums]);
+  }
+  const row=([name,v])=>"<tr><th>"+esc(name)+"</th>"+v.map(n=>"<td>"+fmt(n)+"</td>").join("")+"</tr>";
+  box.innerHTML=rows.length?"<table><thead><tr><th>همکار</th><th>تا ۷ روز</th><th>۸ تا ۳۰ روز</th><th>بیش از ۳۰ روز</th><th>آینده / نامعلوم</th><th>جمع</th></tr></thead><tbody>"+rows.map(row).join("")+"</tbody><tfoot>"+row(["جمع",total])+"</tfoot></table>":"طلب بازی در این محدوده نیست.";
+}
+$("#aging").addEventListener("toggle",renderCredit);
+$("#aging").addEventListener("input",renderCredit);
 function renderCredit(){
   const opts='<option value="">انتخاب همکار / مشتری</option>'+Array.from(col.customers).sort((a,b)=>String(a[1].name||"").localeCompare(String(b[1].name||""),"fa")).map(([id,c])=>'<option value="'+esc(id)+'">'+esc(c.name)+(c.phone?" — "+esc(c.phone):"")+"</option>").join("");
   for(const id of ["cr-customer","sl-credit-customer"]){
@@ -3911,7 +3997,9 @@ function renderCredit(){
   const groups=creditGroups(),open=groups.filter(g=>g.balance>0);
   $("#cr-sum").innerHTML='<div class="stat"><b class="num">'+fmt(open.length)+'</b><span>همکار بدهکار</span></div><div class="stat"><b class="num">'+fmt(groups.reduce((a,g)=>a+g.balance,0))+'</b><span>جمع طلب باز (تومان)</span></div><div class="stat"><b class="num">'+fmt(groups.reduce((a,g)=>a+g.paid,0))+'</b><span>جمع وصول شده (تومان)</span></div>';
   const q=norm($("#cr-q").value),digits=digitsOf(q),filter=$("#cr-filter").value;
-  const rows=groups.filter(g=>(!q||norm(g.name).includes(q)||(digits&&digitsOf(g.phone).includes(digits)))&&(filter==="all"||(filter==="open"?g.balance>0:g.balance===0)));
+  const matches=groups.filter(g=>!q||norm(g.name).includes(q)||(digits&&digitsOf(g.phone).includes(digits)));
+  renderAging(matches);
+  const rows=matches.filter(g=>(filter==="all"||(filter==="open"?g.balance>0:g.balance===0)));
   if(!rows.length){$("#cr-list").innerHTML='<div class="card empty">'+(!creditReady()?"در حال بارگذاری حساب همکاران…":!groups.length?"هنوز بدهی همکار ثبت نشده است.":"حسابی با این فیلتر پیدا نشد.")+"</div>";return}
   $("#cr-list").innerHTML=rows.map(g=>{
     const entries=g.entries.slice().sort((a,b)=>(b.doc.date||"").localeCompare(a.doc.date||"")||(b.doc.created||0)-(a.doc.created||0));
